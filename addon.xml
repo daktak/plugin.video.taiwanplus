@@ -1,10 +1,23 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<addon id="plugin.video.taiwanplus" name="TaiwanPlus" version="1.0.3" provider-name="TaiwanPlus">
+<addon id="plugin.video.taiwanplus" name="TaiwanPlus" version="1.1.0" provider-name="TaiwanPlus">
     <requires>
-        <import addon="xbmc.python" version="3.0.0"/>
-        <import addon="script.module.pycryptodome" version="1.0"/>
+        <import addon="xbmc.python" version="3.0.1" optional="false"/>
+        <import addon="script.module.pycryptodome" version="1.0" optional="false"/>
+        <import addon="inputstream.adaptive" version="0.0.0" optional="false"/>
     </requires>
+
     <extension point="xbmc.python.pluginsource" library="main.py">
         <provides>video</provides>
+    </extension>
+
+    <extension point="kodi.addon.metadata" name="TaiwanPlus">
+        <summary lang="en_GB">Browse, search and play TaiwanPlus videos</summary>
+        <description lang="en_GB">Kodi video plugin for TaiwanPlus (com.tw.taiwanplus) videos, live stream, categories, search and Brightcove playback. Targets Kodi Omega 21.3+.</description>
+        <license>GPL-3.0-only</license>
+        <platform>all</platform>
+        <language>en_GB</language>
+        <assets>
+            <icon>icon.png</icon>
+        </assets>
     </extension>
 </addon>

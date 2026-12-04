@@ -358,6 +358,8 @@ class TaiwanPlus:
                 "mime_type": "application/x-mpegURL",
                 "default": True,
                 "label": label,
+                "inputstream": "inputstream.adaptive",
+                "manifest_type": "hls",
             }
         ]
 
@@ -376,12 +378,13 @@ class TaiwanPlus:
                 pass
         if info is None:
             info = {"title": name, "mediatype": "video", "mimetype": "video"}
+        self._set_video_info(item, info)
         try:
-            item.setInfo("video", info)
+            item.setProperty("IsPlayable", "1" if is_playable else "0")
         except Exception:
             pass
         try:
-            item.setProperty("IsPlayable", "1" if is_playable else "0")
+            item.setIsPlayable(is_playable)
         except Exception:
             pass
         try:
@@ -389,6 +392,38 @@ class TaiwanPlus:
         except Exception:
             pass
         return item
+
+    @staticmethod
+    def _set_video_info(item, info):
+        if not isinstance(info, dict):
+            return
+        # Kodi Omega prefers InfoTagVideo; keep setInfo() as fallback.
+        try:
+            tag = item.getVideoInfoTag()
+            if info.get("title"):
+                tag.setTitle(info.get("title"))
+            if info.get("description"):
+                tag.setPlot(info.get("description"))
+            if info.get("mediatype"):
+                tag.setMediaType(info.get("mediatype"))
+            duration = info.get("duration")
+            if duration is not None:
+                try:
+                    if isinstance(duration, str) and ":" in duration:
+                        parts = duration.split(":")
+                        seconds = sum(int(p) * (60 ** (len(parts) - 1 - i)) for i, p in enumerate(parts))
+                    else:
+                        seconds = int(float(duration))
+                    tag.setDuration(seconds)
+                except Exception:
+                    pass
+            return
+        except Exception:
+            pass
+        try:
+            item.setInfo("video", info)
+        except Exception:
+            pass
 
     @staticmethod
     def _vod_info(vod):
@@ -772,6 +807,24 @@ def main(args=None):
             li.setProperty("IsPlayable", "true")
         except Exception:
             pass
+        try:
+            li.setIsPlayable(True)
+        except Exception:
+            pass
+        if isinstance(first, dict):
+            try:
+                li.setMimeType(first.get("mime_type") or "application/x-mpegURL")
+            except Exception:
+                pass
+            try:
+                li.setContentLookup(False)
+            except Exception:
+                pass
+            try:
+                li.setProperty("inputstream", first.get("inputstream") or "inputstream.adaptive")
+                li.setProperty("inputstream.adaptive.manifest_type", first.get("manifest_type") or first.get("format") or "hls")
+            except Exception:
+                pass
         xbmcplugin.setResolvedUrl(handle, bool(stream_url), li)
         return
 

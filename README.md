@@ -29,8 +29,8 @@ Based on the reverse-engineered behaviour of the official Android client
 
 Copy this folder into the Kodi addons directory as
 `~/.kodi/addons/plugin.video.taiwanplus/` (or install via a Kodi repository).
-Requires `xbmc.python` and a player with `inputstream.adaptive` support
-(Kodi >= 21.3 recommended).
+Requires **Kodi Omega 21.3+**, `xbmc.python` **3.0.1**,
+`script.module.pycryptodome`, and `inputstream.adaptive`.
 
 
 ## Auth (how the token is obtained)
@@ -76,7 +76,7 @@ This is a preference, not a guarantee; not every VOD has every resolution.
 
 ## Notes
 
-- The plugin targets the Kodi 21.3+ Python video plugin API (`IResolveURL`).
+- The plugin targets Kodi Omega 21.3+ (`xbmcpython.pluginsource`, `setResolvedUrl`, `InfoTagVideo`, `inputstream.adaptive`).
 - Playback resolves an HLS stream from the Brightcove video id returned by the
   content API.
 - Content API calls are authenticated with a token obtained via
