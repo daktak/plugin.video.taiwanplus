@@ -1,0 +1,699 @@
+"""TaiwanPlus video plugin for Kodi.
+
+Browse, search and play TaiwanPlus (Taiwan Plus) videos.
+
+Mirrors the backend behaviour of the official Android client (com.tw.taiwanplus,
+TaiwanPlus v1.0.46):
+
+  * Content API: https://cmsapi.taiwanplus.com/
+  * Web base:    https://www.taiwanplus.com/
+  * Images:       https://prod-img.taiwanplus.com/
+  * Playback:     Brightcove Edge API (https://edge.api.brightcove.com/playback/v1)
+
+Resolve paths (after the plugin prefix):
+
+  "" / "browse"                          -> root listing (live + categories)
+  "browse/category/<id>"                 -> VODs inside a category
+  "browse/program/<id>"                  -> VODs of a program
+  "browse/program/<id>/season/<sid>"    -> VODs of a season
+  "search"                               -> popular searches
+  "search/<keyword>"                     -> search results
+  "play/<vodId>"                         -> play a VOD
+  "play/live"                            -> play the live channel
+"""
+
+import base64
+import json
+import os
+import urllib.parse
+import urllib.request
+import uuid
+
+import xbmc
+import xbmcaddon
+import xbmcgui
+import xbmcplugin
+
+try:
+    from Crypto.Cipher import AES          # pycryptodome
+except Exception:  # pragma: no cover
+    try:
+        from Cryptodome.Cipher import AES  # pycryptodomex
+    except Exception:
+        AES = None
+
+ADDON_ID = "plugin.video.taiwanplus"
+RESOLVE_PREFIX = "plugin://plugin.video.taiwanplus/"
+
+ADDON = xbmcaddon.Addon(ADDON_ID)
+
+API_BASE = "https://cmsapi.taiwanplus.com/"
+IMAGE_BASE = "https://prod-img.taiwanplus.com/"
+WEB_BASE = "https://www.taiwanplus.com/"
+BRIGHTCOVE_BASE = "https://edge.api.brightcove.com/playback/v1/"
+BRIGHTCOVE_ACCOUNT_ID = "6282251407001"
+BRIGHTCOVE_POLICY = (
+    "BCpkADawqM1hhFrsYBsPZF7s7C1mjfOqTFzocr--V36DU9sHyBXkT6bD-H7F1hp4b48tzzGI-XRjSXKzL4fGVS76wr"
+    "Mt50HUmZbMcaPodElW8XmhQSi074wmn384Fh7Mh2lEDzV7vKTIYnY0x2eOp92o4IJsBIQpT9_w5Q"
+)
+AUTH_HASH = ADDON.getSetting("auth_hash")
+ACCESS_TOKEN = ADDON.getSetting("access_token")
+
+# ---- Auth hash construction (reverse-engineered from the official app) ----
+PACKAGE_NAME = "com.tw.taiwanplus"
+AES_KEY = b"hbHng5BdV9urtepKZPMynFrBVt98NkCk"   # UTF-8, AES-256 key
+AES_IV = b"4bue3paq7Ukg"                         # UTF-8, 12-byte GCM nonce
+AES_TAG_BITS = 128
+AES_TRANSFORMATION = "AES/GCM/NoPadding"
+DEVICE_ID_SETTING = "device_id"
+
+CATEGORY_TYPE_PROGRAM = 2
+CATEGORY_TYPE_NEWS = 0
+PAGE_SIZE = 20
+CONTENT_TYPE_VOD = 1
+
+TYPE_VOD = 1
+TYPE_BREAKING_NEWS = 2
+TYPE_PRESS = 3
+TYPE_LIVE_UPDATE = 4
+TYPE_SPECIAL_PAGE = 5
+
+LIVE_PATH = "live"
+
+# The auth endpoint rejects browser user agents ("9801 Invalid client auth hash
+# content"). It expects the official Android client's user-agent format.
+USER_AGENT = (
+    "TaiwanPlus/1.0.46 (Android/14; sdk_gphone64_x86_64; "
+    "sdk_gphone64_x86_64; Release)"
+)
+ACCEPT_LANGUAGE = "zh-TW, zh;q=0.9, en-US;q=0.8, en;q=0.7"
+CLIENT_PLATFORM = "Android"
+CLIENT_ID = ""
+TIMEOUT = 30
+
+
+class TaiwanPlus:
+
+    def __init__(self):
+        self.token = None
+        self._device_id = None
+
+    # ------------------------------------------------------------------ #
+    # Kodi plugin API                                                     #
+    # ------------------------------------------------------------------ #
+
+    def _dispatch(self, url):
+        path = url
+        if path.startswith(RESOLVE_PREFIX):
+            path = path[len(RESOLVE_PREFIX):]
+        path = path.split("?", 1)[0].split("#", 1)[0].lstrip("/")
+        self.log("resolve: %s" % path)
+
+        if path == "" or path == "browse":
+            return self._root()
+        if path == "search":
+            return self._search_keyword_prompt()
+        if path.startswith("search/"):
+            keyword = urllib.parse.unquote(path[len("search/"):])
+            return self._search(keyword if keyword else None)
+        if path.startswith("play/"):
+            target = path[len("play/"):]
+            if target == LIVE_PATH:
+                return self._play_live()
+            if target:
+                return self._play_vod(target)
+            return []
+        if path.startswith("browse/"):
+            return self._browse(path[len("browse/"):])
+        return self._root()
+
+    # ------------------------------------------------------------------ #
+    # HTTP helpers                                                        #
+    # ------------------------------------------------------------------ #
+
+    def log(self, message, level=xbmc.LOGINFO):
+        xbmc.log("[TaiwanPlus] %s" % message, level)
+
+    def get_token(self):
+        if self.token:
+            return self.token
+        if ACCESS_TOKEN:
+            self.token = ACCESS_TOKEN
+            return self.token
+        data = self._request_json("auth/token", method="POST", form=True, payload={"hash": self.auth_hash()})
+        token = None
+        if isinstance(data, dict):
+            token = data.get("data")
+            if not data.get("success") and not token:
+                self.log("auth token error: %s %s" % (data.get("code"), data.get("message")), xbmc.LOGWARNING)
+        if token:
+            self.token = token
+        return self.token
+
+    # ------------------------------------------------------------------ #
+    # Auth hash generation (AES/GCM, reverse-engineered from the app)     #
+    # ------------------------------------------------------------------ #
+
+    def auth_hash(self):
+        # Explicit override wins (e.g. captured hash from the official app).
+        if AUTH_HASH:
+            return AUTH_HASH
+        return aescrypt_encrypt("%s:%s" % (self.device_id(), PACKAGE_NAME))
+
+    def device_id(self):
+        # Official app uses Settings.Secure.ANDROID_ID; here we generate a
+        # stable random id once and persist it as a Kodi addon setting.
+        if self._device_id:
+            return self._device_id
+        try:
+            existing = ADDON.getSetting(DEVICE_ID_SETTING)
+        except Exception:
+            existing = ""
+        if existing:
+            self._device_id = existing
+            return self._device_id
+        generated = uuid.uuid4().hex
+        try:
+            ADDON.setSetting(DEVICE_ID_SETTING, generated)
+        except Exception:
+            pass
+        self._device_id = generated
+        return self._device_id
+
+    def _headers(self):
+        headers = {
+            "Accept": "application/json",
+            "Accept-Language": ACCEPT_LANGUAGE,
+            "Referer": WEB_BASE,
+            "Connection": "keep-alive",
+            "User-Agent": USER_AGENT,
+            "Platform": CLIENT_PLATFORM,
+            "ClientID": self.device_id() or CLIENT_ID,
+        }
+        token = ACCESS_TOKEN or self.token
+        if token:
+            headers["Token"] = token
+        return headers
+
+    def _request_json(self, path, method="GET", payload=None, form=False, raw_data=None, content_type=None, extra_headers=None):
+        is_external = path.startswith("http://") or path.startswith("https://")
+        url = path if is_external else API_BASE + path
+        data = raw_data
+        # Authenticate before content requests (never for auth/token itself).
+        if not is_external and path != "auth/token":
+            self.get_token()
+        if is_external:
+            headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+        else:
+            headers = self._headers()
+        if payload is not None:
+            if form:
+                data = urllib.parse.urlencode(payload).encode("utf-8")
+                content_type = content_type or "application/x-www-form-urlencoded"
+            else:
+                data = json.dumps(payload).encode("utf-8")
+                content_type = content_type or "application/json"
+        if data is not None and content_type is None:
+            content_type = "application/json"
+        if data is not None and content_type is not None:
+            headers["Content-Type"] = content_type
+        if extra_headers:
+            headers.update(extra_headers)
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        self.log("API %s %s" % (method, path))
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            raw = response.read().decode("utf-8")
+        if not raw:
+            return {}
+        return json.loads(raw)
+
+    # ------------------------------------------------------------------ #
+    # Brightcove playback                                                  #
+    # ------------------------------------------------------------------ #
+
+    def _brightcove_stream_url(self, video_id):
+        path = BRIGHTCOVE_BASE + "accounts/%s/videos/%s" % (BRIGHTCOVE_ACCOUNT_ID, video_id)
+        data = self._request_json(path, method="GET", extra_headers={"BCOV-POLICY": BRIGHTCOVE_POLICY})
+        entries = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            sources = entry.get("sources")
+            if not isinstance(sources, list):
+                source = entry.get("source")
+                sources = [source] if isinstance(source, dict) else []
+            for source in sources:
+                if not isinstance(source, dict):
+                    continue
+                mime_type = str(source.get("mimeType") or source.get("mime_type") or source.get("type") or "")
+                urls = []
+                inner = source.get("sources")
+                if isinstance(inner, list):
+                    for item in inner:
+                        if isinstance(item, dict) and (item.get("url") or item.get("src")):
+                            urls.append(item.get("url") or item.get("src"))
+                if source.get("url") or source.get("src"):
+                    urls.append(source.get("url") or source.get("src"))
+                mime = mime_type.lower()
+                if any(token in mime for token in ("mpegurl", "dash", "hls")) or any(u.lower().endswith((".m3u8", ".mpd")) for u in urls):
+                    if urls:
+                        return urls[0]
+        return None
+
+    def _play_stream(self, url, label="TaiwanPlus"):
+        return [
+            {
+                "url": url,
+                "format": "hls",
+                "mime_type": "application/x-mpegURL",
+                "default": True,
+                "label": label,
+            }
+        ]
+
+    # ------------------------------------------------------------------ #
+    # List item helpers                                                    #
+    # ------------------------------------------------------------------ #
+
+    def _list_item(self, name, path, is_playable, thumb=None, info=None):
+        item = xbmcgui.ListItem(name, path=path)
+        try:
+            item.setThumbnail(thumb or "")
+        except Exception:
+            try:
+                item.setProperty("thumbnail", thumb or "")
+            except Exception:
+                pass
+        if info is None:
+            info = {"title": name, "mediatype": "video", "mimetype": "video"}
+        try:
+            item.setInfo("video", info)
+        except Exception:
+            pass
+        try:
+            item.setProperty("IsPlayable", "1" if is_playable else "0")
+        except Exception:
+            pass
+        try:
+            item.setProperty("_kodi_isPlayable", "1" if is_playable else "0")
+        except Exception:
+            pass
+        return item
+
+    @staticmethod
+    def _vod_info(vod):
+        if not isinstance(vod, dict):
+            return {}
+        info = {"title": vod.get("title") or "", "mediatype": "video", "mimetype": "video"}
+        if vod.get("description") or vod.get("shortDescription"):
+            info["description"] = vod.get("description") or vod.get("shortDescription")
+        if vod.get("length"):
+            info["duration"] = vod.get("length")
+        return info
+
+    def _vod_list_items(self, vods, playable=True):
+        items = []
+        if not isinstance(vods, list):
+            return items
+        for vod in vods:
+            if not isinstance(vod, dict):
+                continue
+            vod_id = vod.get("vodId")
+            if vod_id is None:
+                vod_id = vod.get("id")
+            if vod_id is None:
+                vod_id = vod.get("videoId")
+            items.append(
+                self._list_item(
+                    vod.get("title") or "Unknown",
+                    RESOLVE_PREFIX + "play/%s" % vod_id if playable else RESOLVE_PREFIX + "browse/unknown",
+                    playable,
+                    vod.get("image"),
+                    self._vod_info(vod),
+                )
+            )
+        return items
+
+    def _program_list_items(self, programs):
+        items = []
+        if not isinstance(programs, list):
+            return items
+        for program in programs:
+            if not isinstance(program, dict):
+                continue
+            program_id = program.get("programId") or program.get("id")
+            if program_id is None:
+                continue
+            title = program.get("programTitle") or program.get("title") or program.get("name") or "Program %s" % program_id
+            items.append(
+                self._list_item(
+                    title,
+                    RESOLVE_PREFIX + "browse/program/%s" % program_id,
+                    False,
+                    program.get("image"),
+                    {"title": title, "mediatype": "video"},
+                )
+            )
+        return items
+
+    def _category_items(self, category_id, data):
+        items = []
+        payload = data.get("data") if isinstance(data, dict) else data
+        if isinstance(payload, list):
+            return self._vod_list_items(payload)
+        if not isinstance(payload, dict):
+            return items
+
+        subcategories = payload.get("subCategories")
+        if isinstance(subcategories, list):
+            for sub in subcategories:
+                if not isinstance(sub, dict):
+                    continue
+                sub_id = sub.get("id")
+                if sub_id is None:
+                    continue
+                items.append(
+                    self._list_item(
+                        sub.get("name") or sub.get("title") or "Category %s" % sub_id,
+                        RESOLVE_PREFIX + "browse/category/%s" % sub_id,
+                        False,
+                        sub.get("image"),
+                        {"title": sub.get("name") or sub.get("title") or "Category"},
+                    )
+                )
+
+        items.extend(self._program_list_items(payload.get("programs")))
+
+        vods = payload.get("vods")
+        if not isinstance(vods, list):
+            vods = payload.get("data") if isinstance(payload.get("data"), list) else []
+        items.extend(self._vod_list_items(vods))
+        return items
+
+    def _subcategories_for(self, category_id):
+        try:
+            data = self._request_json("category/%d" % CATEGORY_TYPE_PROGRAM, method="GET")
+        except Exception as exc:
+            self.log("unable to load subcategories for %s: %s" % (category_id, exc), xbmc.LOGWARNING)
+            return []
+        categories = data.get("data") if isinstance(data, dict) else None
+        categories = categories if isinstance(categories, list) else []
+
+        def find(categories):
+            for category in categories:
+                if not isinstance(category, dict):
+                    continue
+                if str(category.get("id")) == str(category_id):
+                    return category
+                found = find(category.get("subCategories") or [])
+                if found is not None:
+                    return found
+            return None
+
+        category = find(categories)
+        subcategories = category.get("subCategories") if isinstance(category, dict) else None
+        if not isinstance(subcategories, list):
+            return []
+        items = []
+        for sub in subcategories:
+            if not isinstance(sub, dict):
+                continue
+            sub_id = sub.get("id")
+            if sub_id is None:
+                continue
+            items.append(
+                self._list_item(
+                    sub.get("name") or sub.get("title") or "Category %s" % sub_id,
+                    RESOLVE_PREFIX + "browse/category/%s" % sub_id,
+                    False,
+                    sub.get("image"),
+                    {"title": sub.get("name") or sub.get("title") or "Category"},
+                )
+            )
+        return items
+
+    # ------------------------------------------------------------------ #
+    # Browse                                                               #
+    # ------------------------------------------------------------------ #
+
+    def _root(self):
+        items = []
+        items.append(self._list_item("Live", RESOLVE_PREFIX + "play/" + LIVE_PATH, True, "", {"title": "Live"}))
+
+        for category_type in (CATEGORY_TYPE_PROGRAM, CATEGORY_TYPE_NEWS):
+            try:
+                data = self._request_json("category/%d" % category_type, method="GET")
+            except Exception as exc:
+                self.log("category %d unavailable: %s" % (category_type, exc), xbmc.LOGWARNING)
+                continue
+            categories = data.get("data") if isinstance(data, dict) else None
+            categories = categories if isinstance(categories, list) else []
+            for category in categories:
+                if not isinstance(category, dict):
+                    continue
+                category_id = category.get("id")
+                if category_id is None:
+                    continue
+                items.append(
+                    self._list_item(
+                        category.get("name") or category.get("title") or "Category %s" % category_id,
+                        RESOLVE_PREFIX + "browse/category/%s" % category_id,
+                        False,
+                        category.get("image"),
+                        {"title": category.get("name") or category.get("title") or "Category"},
+                    )
+                )
+
+        items.append(
+            self._list_item(
+                "Search",
+                RESOLVE_PREFIX + "search",
+                False,
+                "",
+                {"title": "Search"},
+            )
+        )
+        return items
+
+    def _browse(self, sub):
+        if sub == "":
+            return self._root()
+        if sub.startswith("category/"):
+            category_id = sub[len("category/"):]
+            data = self._request_json(
+                "category/%s/contents/page/1/size/%d" % (category_id, PAGE_SIZE),
+                method="GET",
+            )
+            items = self._category_items(category_id, data)
+            if not items:
+                items = self._subcategories_for(category_id)
+            return items
+        if sub.startswith("program/"):
+            rest = sub[len("program/"):]
+            if "/season/" in rest:
+                program_id, season_id = rest.split("/season/", 1)
+                data = self._request_json(
+                    "program/%s/season/%s/vods/page/1/size/%d" % (program_id, season_id, PAGE_SIZE),
+                    method="GET",
+                )
+            else:
+                program_id = rest
+                data = self._request_json(
+                    "program/%s/vods/page/1/size/%d" % (program_id, PAGE_SIZE),
+                    method="GET",
+                )
+            vods = data.get("data") if isinstance(data, dict) else None
+            vods = vods.get("vods") if isinstance(vods, dict) else vods
+            return self._vod_list_items(vods if isinstance(vods, list) else [])
+        return self._root()
+
+    def _popular_searches(self):
+        data = self._request_json("search/popular", method="GET")
+        results = data.get("data") if isinstance(data, dict) else None
+        results = results.get("searchResultData") if isinstance(results, dict) else results
+        items = []
+        if isinstance(results, list):
+            for vod in results:
+                if not isinstance(vod, dict):
+                    continue
+                items.append(
+                    self._list_item(
+                        vod.get("title") or "Result",
+                        RESOLVE_PREFIX + "search/" + urllib.parse.quote(str(vod.get("keyword") or ""), safe=""),
+                        False,
+                        vod.get("image"),
+                        self._vod_info(vod),
+                    )
+                )
+        return items
+
+    def _search(self, keyword):
+        if not keyword:
+            return self._popular_searches()
+        data = self._request_json(
+            "search",
+            method="POST",
+            payload={
+                "categoryType": CATEGORY_TYPE_PROGRAM,
+                "keyword": keyword,
+                "beginDate": "",
+                "endDate": "",
+                "tagId": None,
+                "page": 1,
+                "size": PAGE_SIZE,
+            },
+        )
+        results = data.get("data") if isinstance(data, dict) else None
+        results = results.get("searchResultData") if isinstance(results, dict) else results
+        return self._search_results(results)
+
+    def _search_results(self, results):
+        items = []
+        if not isinstance(results, list):
+            return items
+        for vod in results:
+            if not isinstance(vod, dict):
+                continue
+            is_vod = vod.get("type") == TYPE_VOD
+            items.append(
+                self._list_item(
+                    vod.get("title") or "Result",
+                    RESOLVE_PREFIX + "play/%s" % vod.get("vodId") if is_vod else RESOLVE_PREFIX + "search/" + urllib.parse.quote(str(vod.get("title") or ""), safe=""),
+                    is_vod,
+                    vod.get("image"),
+                    self._vod_info(vod),
+                )
+            )
+        return items
+
+    # ------------------------------------------------------------------ #
+    # Play                                                                #
+    # ------------------------------------------------------------------ #
+
+    def _play_vod(self, vod_id):
+        data = self._request_json("vods/%s/detail" % vod_id, method="GET")
+        detail = data.get("data") if isinstance(data, dict) else None
+        video_id = None
+        if isinstance(detail, dict):
+            video_id = detail.get("brightcoveVideoId")
+        if not video_id and isinstance(data, dict) and isinstance(data.get("data"), dict):
+            video_id = data["data"].get("brightcoveVideoId")
+        if not video_id:
+            self.log("Unable to resolve brightcove video id for vod %s" % vod_id, xbmc.LOGWARNING)
+            return []
+        url = self._brightcove_stream_url(video_id)
+        if not url:
+            self.log("Unable to resolve brightcove stream for %s" % video_id, xbmc.LOGWARNING)
+            return []
+        return self._play_stream(url, "TaiwanPlus")
+
+    def _play_live(self):
+        data = self._request_json("live/bcvideoid", method="GET")
+        video_id = None
+        if isinstance(data, dict):
+            video_id = data.get("data")
+        if not video_id and isinstance(data, dict) and isinstance(data.get("data"), dict):
+            video_id = data["data"].get("brightcoveVideoId")
+        if not video_id:
+            self.log("Unable to resolve live brightcove video id", xbmc.LOGWARNING)
+            return []
+        url = self._brightcove_stream_url(video_id)
+        if not url:
+            self.log("Unable to resolve live brightcove stream for %s" % video_id, xbmc.LOGWARNING)
+            return []
+        return self._play_stream(url, "TaiwanPlus Live")
+
+
+def aescrypt_encrypt(message):
+    """AES/GCM-NoPadding encrypt -> Base64 (Android Base64.DEFAULT).
+
+    Reverse-engineered from com.tw.taiwanplus.remote.network.AESCrypt:
+      key   = b"hbHng5BdV9urtepKZPMynFrBVt98NkCk"
+      iv    = b"4bue3paq7Ukg"
+      tag   = 128 bits, appended to ciphertext, then Base64 (adds trailing \n)
+    """
+    if AES is None:
+        raise RuntimeError("AES (pycryptodome/Cryptodome) is required for auth hash generation")
+    data = message.encode("utf-8")
+    cipher = AES.new(AES_KEY, AES.MODE_GCM, nonce=AES_IV, mac_len=AES_TAG_BITS // 8)
+    encrypted = cipher.encrypt(data) + cipher.digest()   # append GCM tag (Java/Android order)
+    return base64.b64encode(encrypted).decode("ascii") + "\n"   # Android Base64.DEFAULT
+
+
+# ---------------------------------------------------------------------- #
+# Classic Kodi plugin entry point                                         #
+# ---------------------------------------------------------------------- #
+
+def main(args=None):
+    """Kodi invokes `main.py` with sys.argv = [url, handle, querystring]."""
+    import sys
+
+    if args is None:
+        args = sys.argv
+    url = args[0] if len(args) > 0 else ""
+    try:
+        handle = int(args[1]) if len(args) > 1 else -1
+    except (TypeError, ValueError):
+        handle = -1
+
+    plugin = TaiwanPlus()
+
+    try:
+        result = plugin._dispatch(url)
+    except Exception as exc:  # never crash Kodi; surface a failure instead
+        plugin.log("dispatch error: %s" % exc, xbmc.LOGERROR)
+        xbmcplugin.endOfDirectory(handle, succeeded=False)
+        return
+
+    if result is None:
+        xbmcplugin.endOfDirectory(handle, succeeded=False)
+        return
+
+    # Playback resolution: a list of stream dicts (or a plain stream URL).
+    if _is_stream_result(result):
+        streams = result if isinstance(result, list) else [result]
+        first = streams[0]
+        if isinstance(first, dict):
+            stream_url = first.get("url") or ""
+            label = first.get("label") or "TaiwanPlus"
+        else:
+            stream_url = first
+            label = "TaiwanPlus"
+        li = xbmcgui.ListItem(label, path=stream_url)
+        try:
+            li.setProperty("IsPlayable", "true")
+        except Exception:
+            pass
+        xbmcplugin.setResolvedUrl(handle, bool(stream_url), li)
+        return
+
+    # Directory listing.
+    for item in result:
+        path = item.getPath()
+        is_folder = not _is_playable(item)
+        xbmcplugin.addDirectoryItem(handle, path, item, is_folder)
+    try:
+        xbmcplugin.setContent(handle, "videos")
+    except Exception:
+        pass
+    xbmcplugin.endOfDirectory(handle, succeeded=True)
+
+
+def _is_stream_result(result):
+    if not result:
+        return False
+    first = result[0] if isinstance(result, list) else result
+    if isinstance(first, xbmcgui.ListItem):
+        return False
+    return isinstance(first, dict) and "url" in first or isinstance(first, str)
+
+
+def _is_playable(item):
+    try:
+        return item.getProperty("_kodi_isPlayable") == "1"
+    except Exception:
+        return False
+
+
+if __name__ == "__main__":
+    main()

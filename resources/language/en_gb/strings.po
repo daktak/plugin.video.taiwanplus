@@ -1,0 +1,31 @@
+[plugin.video.taiwanplus]
+name=TaiwanPlus
+description=Browse, search and play TaiwanPlus videos
+type=video
+language=en_GB
+
+[plugin.video.taiwanplus.General]
+30000=Live
+30001=Programs
+30002=News
+30003=Search
+30004=Play
+
+[plugin.video.taiwanplus.Auth]
+30005=Authentication
+30006=Auth hash
+30007=Auth hash used to obtain an access token from cmsapi.taiwanplus.com (Settings.Secure.ANDROID_ID from the official Android app)
+30008=Access token
+30009=Access token for cmsapi.taiwanplus.com. Leave blank to fetch automatically using the auth hash.
+30010=Play
+30011=Play live
+
+[plugin.video.taiwanplus.Auth]
+30016=Device ID
+30017=Stable device id used to build the auth hash (auto-generated on first run)
+
+[plugin.video.taiwanplus.Error]
+30012=TaiwanPlus content is unavailable. Please try again later.
+30013=Unable to resolve video stream.
+30014=Unable to reach TaiwanPlus service.
+30015=Unable to authenticate with TaiwanPlus service.

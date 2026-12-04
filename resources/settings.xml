@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<settings version="1">
+    <section id="plugin.video.taiwanplus">
+        <category id="auth" label="30005">
+            <group id="1">
+                <setting type="string" id="auth_hash" label="30006" help="30007" default="">
+                    <control format="string" type="edit"><heading>30006</heading></control>
+                    <constraints><allowempty>true</allowempty></constraints>
+                </setting>
+                <setting type="string" id="access_token" label="30008" help="30009" default="">
+                    <control format="string" type="edit"><heading>30008</heading></control>
+                    <constraints><allowempty>true</allowempty></constraints>
+                </setting>
+                <setting type="string" id="device_id" label="30016" help="30017" default="">
+                    <control format="string" type="edit"><heading>30016</heading></control>
+                    <constraints><allowempty>true</allowempty></constraints>
+                </setting>
+            </group>
+        </category>
+    </section>
+</settings>
