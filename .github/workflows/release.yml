@@ -1,0 +1,65 @@
+name: Release Kodi addon
+
+on:
+  push:
+    tags:
+      - "*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Kodi addon zip
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          addon_id="plugin.video.taiwanplus"
+          version="$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("addon.xml").getroot().get("version", "0.0.0"))')"
+          output="${addon_id}-${version}.zip"
+          staging="$(mktemp -d)"
+
+          mkdir -p "${staging}/${addon_id}"
+          tar \
+            --exclude="./.git" \
+            --exclude="./.github" \
+            --exclude="./__pycache__" \
+            --exclude="*.pyc" \
+            --exclude="*.zip" \
+            --exclude="./dist" \
+            -cf - . \
+            | tar -xf - -C "${staging}/${addon_id}"
+
+          (
+            cd "${staging}"
+            zip -r -q "${GITHUB_WORKSPACE}/${output}" "${addon_id}"
+          )
+
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "output=${output}" >> "${GITHUB_OUTPUT}"
+
+      - name: Create GitHub release and attach zip
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          VERSION: ${{ steps.build.outputs.version }}
+          OUTPUT: ${{ steps.build.outputs.output }}
+        run: |
+          set -euo pipefail
+
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" "${OUTPUT}" --clobber
+          else
+            gh release create "${TAG_NAME}" "${OUTPUT}" \
+              --title "${TAG_NAME}" \
+              --notes "Kodi addon ${VERSION}"
+          fi
