@@ -61,6 +61,16 @@ hash = AES/GCM-NoPadding-encrypt(
   rejected with `9801 Invalid client auth hash content`.
 * Requires the Kodi `script.module.pycryptodome` module for AES-GCM.
 
+## Subtitles
+
+Subtitle tracks are preserved and exposed through Kodi `inputstream.adaptive`
+instead of collapsing playback to one subtitle. The plugin keeps the original
+HLS master playlist, collects HLS `EXT-X-MEDIA:TYPE=SUBTITLES`, Brightcove
+`text_tracks`, and external subtitle URLs, and passes external URLs to
+`ListItem.setSubtitles()`. Use Kodi's normal subtitle selection during playback.
+`preferred_resolution` filters video renditions only; it does not remove
+subtitle groups.
+
 ## Video quality
 
 The addon has a `preferred_resolution` setting:

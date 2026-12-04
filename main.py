@@ -236,13 +236,19 @@ class TaiwanPlus:
     # ------------------------------------------------------------------ #
 
     def _brightcove_stream_url(self, video_id):
+        result = self._brightcove_stream_url_and_subtitles(video_id)
+        return result[0] if result else None
+
+    def _brightcove_stream_url_and_subtitles(self, video_id):
         path = BRIGHTCOVE_BASE + "accounts/%s/videos/%s" % (BRIGHTCOVE_ACCOUNT_ID, video_id)
         data = self._request_json(path, method="GET", extra_headers={"BCOV-POLICY": BRIGHTCOVE_POLICY})
         entries = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
         hls_urls = []
+        subtitles = []
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
+            subtitles.extend(self._brightcove_text_tracks(entry))
             sources = entry.get("sources")
             if not isinstance(sources, list):
                 source = entry.get("source")
@@ -268,7 +274,112 @@ class TaiwanPlus:
         if not hls_urls:
             return None
         master_url = hls_urls[0]
-        return self._choose_resolution_variant(master_url, self._preferred_resolution())
+        master_text = self._fetch_text(master_url)
+        subtitles.extend(self._hls_subtitles(master_url, master_text))
+        url = self._choose_resolution_variant(master_url, self._preferred_resolution(), master_text=master_text)
+        return url, self._merge_subtitles(subtitles)
+
+    def _fetch_text(self, url):
+        try:
+            request = urllib.request.Request(
+                url,
+                headers={"Accept": "application/vnd.apple.mpegurl", "User-Agent": USER_AGENT, "BCOV-POLICY": BRIGHTCOVE_POLICY},
+            )
+            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+                return response.read().decode("utf-8", "replace")
+        except Exception as exc:
+            self.log("unable to fetch text URL %s: %s" % (url, exc), xbmc.LOGWARNING)
+            return ""
+
+    @staticmethod
+    def _hls_attributes(attrs):
+        result = {}
+        # HLS attributes are KEY=VALUE, with quoted values that may contain commas.
+        for match in re.finditer(r'([A-Z0-9-]+)=("(?:[^"\\]|\\.)*"|[^,]*)', attrs or "", re.IGNORECASE):
+            key = match.group(1).upper()
+            value = match.group(2).strip()
+            if value.startswith('"') and value.endswith('"') and len(value) >= 2:
+                value = value[1:-1]
+            result[key] = value
+        return result
+
+    def _hls_subtitles(self, master_url, playlist):
+        subtitles = []
+        for line in (playlist or "").splitlines():
+            line = line.strip()
+            if not line.startswith("#EXT-X-MEDIA"):
+                continue
+            attrs = self._hls_attributes(line.split(":", 1)[1] if ":" in line else "")
+            if attrs.get("TYPE", "").upper() != "SUBTITLES":
+                continue
+            uri = attrs.get("URI")
+            uri = urllib.parse.urljoin(master_url, uri) if uri else None
+            subtitles.append(
+                {
+                    "name": attrs.get("NAME") or attrs.get("GROUP-ID") or "Subtitle",
+                    "language": attrs.get("LANGUAGE") or attrs.get("LANG") or None,
+                    "uri": uri,
+                    "kind": "forced" if attrs.get("FORCED", "").upper() == "YES" else "subtitles",
+                    "default": attrs.get("DEFAULT", "").upper() == "YES",
+                    "autoselect": attrs.get("AUTOSELECT", "").upper() == "YES",
+                    "forced": attrs.get("FORCED", "").upper() == "YES",
+                    "source": "hls",
+                    "format": "webvtt",
+                    "external": True,
+                }
+            )
+        return subtitles
+
+    @staticmethod
+    def _brightcove_text_tracks(entry):
+        tracks = entry.get("text_tracks") if isinstance(entry, dict) else None
+        if not isinstance(tracks, list):
+            tracks = entry.get("textTracks") if isinstance(entry, dict) else None
+        if not isinstance(tracks, list):
+            return []
+        subtitles = []
+        for track in tracks:
+            if not isinstance(track, dict):
+                continue
+            uri = track.get("src") or track.get("url") or track.get("uri")
+            mime_type = str(track.get("mime_type") or track.get("mimeType") or track.get("type") or "").lower()
+            fmt = "webvtt" if "vtt" in mime_type else "ttml" if "ttml" in mime_type else "srt" if "srt" in mime_type or "subrip" in mime_type else "webvtt"
+            kind = str(track.get("kind") or track.get("type") or "subtitles").lower()
+            # Brightcove exposes trick-play thumbnails as WebVTT metadata tracks.
+            # They are not subtitles and must not be passed to Kodi's subtitle list.
+            if kind in {"metadata", "thumbnail", "thumbnails", "thumb", "trickplay", "tricks", "chapters"} or "thumbnail" in kind:
+                continue
+            subtitles.append(
+                {
+                    "name": track.get("label") or track.get("name") or track.get("language") or track.get("srclang") or "Subtitle",
+                    "language": track.get("srclang") or track.get("language") or track.get("lang") or None,
+                    "uri": uri,
+                    "kind": "forced" if "forced" in kind else kind,
+                    "default": bool(track.get("default")),
+                    "autoselect": bool(track.get("default")),
+                    "forced": "forced" in kind or bool(track.get("forced")),
+                    "source": "brightcove",
+                    "format": fmt,
+                    "mime_type": track.get("mime_type") or track.get("mimeType"),
+                    "external": True,
+                }
+            )
+        return subtitles
+
+    @staticmethod
+    def _merge_subtitles(subtitles):
+        merged = []
+        seen = set()
+        for sub in subtitles or []:
+            if not isinstance(sub, dict):
+                continue
+            uri = sub.get("uri")
+            key = (uri or "", sub.get("name") or "", sub.get("language") or "", sub.get("source") or "")
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(sub)
+        return merged
 
     def _preferred_resolution(self):
         try:
@@ -279,18 +390,16 @@ class TaiwanPlus:
             return PREFERRED_RESOLUTION_DEFAULT
         return value
 
-    def _choose_resolution_variant(self, master_url, preferred):
+    def _choose_resolution_variant(self, master_url, preferred, master_text=None):
         if preferred == "auto" or not master_url or not urllib.parse.urlparse(master_url).path.lower().endswith(".m3u8"):
             return master_url
-        try:
-            request = urllib.request.Request(
-                master_url,
-                headers={"Accept": "application/vnd.apple.mpegurl", "User-Agent": USER_AGENT, "BCOV-POLICY": BRIGHTCOVE_POLICY},
-            )
-            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-                playlist = response.read().decode("utf-8", "replace")
-        except Exception as exc:
-            self.log("unable to fetch HLS playlist for resolution selection: %s" % exc, xbmc.LOGWARNING)
+        if master_text is None:
+            master_text = self._fetch_text(master_url)
+        playlist = master_text
+        if not playlist:
+            return master_url
+        # Preserve master-level audio/subtitle groups for Kodi.
+        if re.search(r"#EXT-X-MEDIA:TYPE=(?:AUDIO|SUBTITLES)", playlist, re.IGNORECASE):
             return master_url
         variants = self._hls_variants(master_url, playlist)
         if not variants:
@@ -350,7 +459,7 @@ class TaiwanPlus:
             )
         return variants
 
-    def _play_stream(self, url, label="TaiwanPlus"):
+    def _play_stream(self, url, label="TaiwanPlus", subtitles=None):
         return [
             {
                 "url": url,
@@ -358,6 +467,10 @@ class TaiwanPlus:
                 "mime_type": "application/x-mpegURL",
                 "default": True,
                 "label": label,
+                "inputstream": "inputstream.adaptive",
+                "manifest_type": "hls",
+                "subtitles": subtitles or [],
+                "subtitle_uris": [s.get("uri") for s in (subtitles or []) if isinstance(s, dict) and s.get("uri")],
             }
         ]
 
@@ -689,11 +802,11 @@ class TaiwanPlus:
         if not video_id:
             self.log("Unable to resolve brightcove video id for vod %s" % vod_id, xbmc.LOGWARNING)
             return []
-        url = self._brightcove_stream_url(video_id)
-        if not url:
+        result = self._brightcove_stream_url_and_subtitles(video_id)
+        if not result or not result[0]:
             self.log("Unable to resolve brightcove stream for %s" % video_id, xbmc.LOGWARNING)
             return []
-        return self._play_stream(url, "TaiwanPlus")
+        return self._play_stream(result[0], "TaiwanPlus", result[1])
 
     def _play_live(self):
         data = self._request_json("live/bcvideoid", method="GET")
@@ -705,11 +818,11 @@ class TaiwanPlus:
         if not video_id:
             self.log("Unable to resolve live brightcove video id", xbmc.LOGWARNING)
             return []
-        url = self._brightcove_stream_url(video_id)
-        if not url:
+        result = self._brightcove_stream_url_and_subtitles(video_id)
+        if not result or not result[0]:
             self.log("Unable to resolve live brightcove stream for %s" % video_id, xbmc.LOGWARNING)
             return []
-        return self._play_stream(url, "TaiwanPlus Live")
+        return self._play_stream(result[0], "TaiwanPlus Live", result[1])
 
 
 def aescrypt_encrypt(message):
@@ -767,11 +880,34 @@ def main(args=None):
         else:
             stream_url = first
             label = "TaiwanPlus"
+            first = {}
         li = xbmcgui.ListItem(label, path=stream_url)
         try:
             li.setProperty("IsPlayable", "true")
         except Exception:
             pass
+        try:
+            mime_type = first.get("mime_type") or "application/x-mpegURL"
+            li.setMimeType(mime_type)
+        except Exception:
+            pass
+        try:
+            li.setContentLookup(False)
+        except Exception:
+            pass
+        try:
+            li.setProperty("inputstream", first.get("inputstream") or "inputstream.adaptive")
+            li.setProperty("inputstream.adaptive.manifest_type", first.get("manifest_type") or "hls")
+        except Exception:
+            pass
+        subtitle_uris = first.get("subtitle_uris") or []
+        if not subtitle_uris and isinstance(first.get("subtitles"), list):
+            subtitle_uris = [s.get("uri") for s in first["subtitles"] if isinstance(s, dict) and s.get("uri")]
+        if subtitle_uris:
+            try:
+                li.setSubtitles(subtitle_uris)
+            except Exception:
+                pass
         xbmcplugin.setResolvedUrl(handle, bool(stream_url), li)
         return
 
