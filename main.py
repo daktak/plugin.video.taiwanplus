@@ -25,6 +25,7 @@ Resolve paths (after the plugin prefix):
 import base64
 import json
 import os
+import re
 import urllib.parse
 import urllib.request
 import uuid
@@ -61,6 +62,9 @@ ACCESS_TOKEN = ADDON.getSetting("access_token")
 
 # ---- Auth hash construction (reverse-engineered from the official app) ----
 PACKAGE_NAME = "com.tw.taiwanplus"
+PREFERRED_RESOLUTION_SETTING = "preferred_resolution"
+PREFERRED_RESOLUTION_DEFAULT = "auto"
+PREFERRED_RESOLUTIONS = ("auto", "360p", "540p", "720p", "1080p", "max")
 AES_KEY = b"hbHng5BdV9urtepKZPMynFrBVt98NkCk"   # UTF-8, AES-256 key
 AES_IV = b"4bue3paq7Ukg"                         # UTF-8, 12-byte GCM nonce
 AES_TAG_BITS = 128
@@ -235,6 +239,7 @@ class TaiwanPlus:
         path = BRIGHTCOVE_BASE + "accounts/%s/videos/%s" % (BRIGHTCOVE_ACCOUNT_ID, video_id)
         data = self._request_json(path, method="GET", extra_headers={"BCOV-POLICY": BRIGHTCOVE_POLICY})
         entries = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+        hls_urls = []
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
@@ -255,10 +260,95 @@ class TaiwanPlus:
                 if source.get("url") or source.get("src"):
                     urls.append(source.get("url") or source.get("src"))
                 mime = mime_type.lower()
-                if any(token in mime for token in ("mpegurl", "dash", "hls")) or any(u.lower().endswith((".m3u8", ".mpd")) for u in urls):
-                    if urls:
-                        return urls[0]
-        return None
+                # Only HLS sources are eligible; DASH is ignored by this Kodi playback path.
+                if "dash" in mime or any(urllib.parse.urlparse(str(u)).path.lower().endswith(".mpd") for u in urls):
+                    continue
+                if "mpegurl" in mime or "hls" in mime or any(urllib.parse.urlparse(str(u)).path.lower().endswith(".m3u8") for u in urls):
+                    hls_urls.extend(str(u) for u in urls if u)
+        if not hls_urls:
+            return None
+        master_url = hls_urls[0]
+        return self._choose_resolution_variant(master_url, self._preferred_resolution())
+
+    def _preferred_resolution(self):
+        try:
+            value = (ADDON.getSetting(PREFERRED_RESOLUTION_SETTING) or "").strip().lower()
+        except Exception:
+            value = ""
+        if value not in PREFERRED_RESOLUTIONS:
+            return PREFERRED_RESOLUTION_DEFAULT
+        return value
+
+    def _choose_resolution_variant(self, master_url, preferred):
+        if preferred == "auto" or not master_url or not urllib.parse.urlparse(master_url).path.lower().endswith(".m3u8"):
+            return master_url
+        try:
+            request = urllib.request.Request(
+                master_url,
+                headers={"Accept": "application/vnd.apple.mpegurl", "User-Agent": USER_AGENT, "BCOV-POLICY": BRIGHTCOVE_POLICY},
+            )
+            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+                playlist = response.read().decode("utf-8", "replace")
+        except Exception as exc:
+            self.log("unable to fetch HLS playlist for resolution selection: %s" % exc, xbmc.LOGWARNING)
+            return master_url
+        variants = self._hls_variants(master_url, playlist)
+        if not variants:
+            return master_url
+        if preferred == "max":
+            chosen = max(variants, key=lambda v: ((v["height"] if v["height"] is not None else -1), v["bandwidth"]))
+            return chosen["uri"]
+        target_height = None
+        match = re.fullmatch(r"(\d+)p", preferred)
+        if match:
+            target_height = int(match.group(1))
+        if target_height is None:
+            return master_url
+        candidates = [v for v in variants if v["height"] is not None and v["height"] <= target_height]
+        if candidates:
+            chosen = max(candidates, key=lambda v: ((v["height"] if v["height"] is not None else -1), v["bandwidth"]))
+        else:
+            # No rendition at or below the requested resolution; choose the lowest available.
+            chosen = min(variants, key=lambda v: ((v["height"] if v["height"] is not None else 10**9), v["bandwidth"]))
+        return chosen["uri"]
+
+    @staticmethod
+    def _hls_variants(master_url, playlist):
+        variants = []
+        lines = (playlist or "").splitlines()
+        for index, line in enumerate(lines):
+            line = line.strip()
+            if not line.startswith("#EXT-X-STREAM-INF"):
+                continue
+            attrs = line.split(":", 1)[1] if ":" in line else ""
+            uri = None
+            for next_index in range(index + 1, len(lines)):
+                candidate = lines[next_index].strip()
+                if not candidate:
+                    continue
+                if candidate.startswith("#"):
+                    break
+                uri = candidate
+                break
+            if not uri:
+                continue
+            width = None
+            height = None
+            resolution = re.search(r"RESOLUTION\s*=\s*(\d+)x(\d+)", attrs, re.IGNORECASE)
+            if resolution:
+                width = int(resolution.group(1))
+                height = int(resolution.group(2))
+            bandwidth_match = re.search(r"(?:^|,)BANDWIDTH\s*=\s*(\d+)", attrs, re.IGNORECASE)
+            bandwidth = int(bandwidth_match.group(1)) if bandwidth_match else 0
+            variants.append(
+                {
+                    "uri": urllib.parse.urljoin(master_url, uri),
+                    "width": width,
+                    "height": height,
+                    "bandwidth": bandwidth,
+                }
+            )
+        return variants
 
     def _play_stream(self, url, label="TaiwanPlus"):
         return [

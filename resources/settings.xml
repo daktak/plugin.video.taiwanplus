@@ -17,5 +17,24 @@
                 </setting>
             </group>
         </category>
+        <category id="playback" label="30018">
+            <group id="1">
+                <setting type="string" id="preferred_resolution" label="30019" help="30020">
+                    <level>0</level>
+                    <default>auto</default>
+                    <control type="spinner" format="string" />
+                    <constraints>
+                        <options>
+                            <option label="30021">auto</option>
+                            <option label="30022">360p</option>
+                            <option label="30023">540p</option>
+                            <option label="30024">720p</option>
+                            <option label="30025">1080p</option>
+                            <option label="30026">max</option>
+                        </options>
+                    </constraints>
+                </setting>
+            </group>
+        </category>
     </section>
 </settings>

@@ -61,6 +61,19 @@ hash = AES/GCM-NoPadding-encrypt(
   rejected with `9801 Invalid client auth hash content`.
 * Requires the Kodi `script.module.pycryptodome` module for AES-GCM.
 
+## Video quality
+
+The addon has a `preferred_resolution` setting:
+
+- `auto` (default): pass the Brightcove HLS master playlist to Kodi and let
+  `inputstream.adaptive` choose renditions.
+- `360p`, `540p`, `720p`, `1080p`: choose the highest-bandwidth HLS rendition
+  not exceeding that height; falls back to the lowest available rendition or the
+  master playlist.
+- `max`: choose the highest-resolution/highest-bandwidth HLS rendition.
+
+This is a preference, not a guarantee; not every VOD has every resolution.
+
 ## Notes
 
 - The plugin targets the Kodi 21.3+ Python video plugin API (`IResolveURL`).
