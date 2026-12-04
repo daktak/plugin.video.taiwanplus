@@ -527,6 +527,21 @@ class TaiwanPlus:
                 )
         return items
 
+    def _search_keyword_prompt(self):
+        try:
+            keyboard = xbmc.Keyboard("", "Search TaiwanPlus")
+            keyboard.setHiddenInput(False)
+            keyboard.doModal()
+            if not keyboard.isConfirmed():
+                return self._popular_searches()
+            keyword = keyboard.getText().strip()
+        except Exception as exc:
+            self.log("search keyboard unavailable: %s" % exc, xbmc.LOGWARNING)
+            keyword = ""
+        if not keyword:
+            return self._popular_searches()
+        return self._search(keyword)
+
     def _search(self, keyword):
         if not keyword:
             return self._popular_searches()
@@ -536,8 +551,6 @@ class TaiwanPlus:
             payload={
                 "categoryType": CATEGORY_TYPE_PROGRAM,
                 "keyword": keyword,
-                "beginDate": "",
-                "endDate": "",
                 "tagId": None,
                 "page": 1,
                 "size": PAGE_SIZE,
@@ -555,10 +568,15 @@ class TaiwanPlus:
             if not isinstance(vod, dict):
                 continue
             is_vod = vod.get("type") == TYPE_VOD
+            vod_id = vod.get("vodId")
+            if vod_id is None:
+                vod_id = vod.get("id")
+            if vod_id is None:
+                vod_id = vod.get("videoId")
             items.append(
                 self._list_item(
                     vod.get("title") or "Result",
-                    RESOLVE_PREFIX + "play/%s" % vod.get("vodId") if is_vod else RESOLVE_PREFIX + "search/" + urllib.parse.quote(str(vod.get("title") or ""), safe=""),
+                    RESOLVE_PREFIX + "play/%s" % vod_id if is_vod else RESOLVE_PREFIX + "search/" + urllib.parse.quote(str(vod.get("title") or ""), safe=""),
                     is_vod,
                     vod.get("image"),
                     self._vod_info(vod),
