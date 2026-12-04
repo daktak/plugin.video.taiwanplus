@@ -358,8 +358,6 @@ class TaiwanPlus:
                 "mime_type": "application/x-mpegURL",
                 "default": True,
                 "label": label,
-                "inputstream": "inputstream.adaptive",
-                "manifest_type": "hls",
             }
         ]
 
@@ -818,11 +816,6 @@ def main(args=None):
                 pass
             try:
                 li.setContentLookup(False)
-            except Exception:
-                pass
-            try:
-                li.setProperty("inputstream", first.get("inputstream") or "inputstream.adaptive")
-                li.setProperty("inputstream.adaptive.manifest_type", first.get("manifest_type") or first.get("format") or "hls")
             except Exception:
                 pass
         xbmcplugin.setResolvedUrl(handle, bool(stream_url), li)

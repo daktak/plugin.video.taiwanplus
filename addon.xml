@@ -3,7 +3,6 @@
     <requires>
         <import addon="xbmc.python" version="3.0.1" optional="false"/>
         <import addon="script.module.pycryptodome" version="1.0" optional="false"/>
-        <import addon="inputstream.adaptive" version="0.0.0" optional="false"/>
     </requires>
 
     <extension point="xbmc.python.pluginsource" library="main.py">
