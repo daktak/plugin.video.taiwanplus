@@ -26,6 +26,7 @@ import base64
 import json
 import os
 import re
+import time
 import urllib.parse
 import urllib.request
 import uuid
@@ -34,6 +35,7 @@ import xbmc
 import xbmcaddon
 import xbmcgui
 import xbmcplugin
+import xbmcvfs
 
 try:
     from Crypto.Cipher import AES          # pycryptodome
@@ -225,8 +227,22 @@ class TaiwanPlus:
             headers.update(extra_headers)
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         self.log("API %s %s" % (method, path))
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-            raw = response.read().decode("utf-8")
+        started = time.monotonic()
+        try:
+            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+                body = response.read()
+                status = getattr(response, "status", None)
+        except Exception as exc:
+            self.log(
+                "API %s %s failed after %.2fs: %s" % (method, path, time.monotonic() - started, exc),
+                xbmc.LOGWARNING,
+            )
+            raise
+        raw = body.decode("utf-8")
+        self.log(
+            "API %s %s -> %s (%d bytes) in %.2fs"
+            % (method, path, status, len(body), time.monotonic() - started)
+        )
         if not raw:
             return {}
         return json.loads(raw)
@@ -240,6 +256,8 @@ class TaiwanPlus:
         return result[0] if result else None
 
     def _brightcove_stream_url_and_subtitles(self, video_id):
+        started = time.monotonic()
+        self.log("Brightcove: requesting playback info for video %s" % video_id)
         path = BRIGHTCOVE_BASE + "accounts/%s/videos/%s" % (BRIGHTCOVE_ACCOUNT_ID, video_id)
         data = self._request_json(path, method="GET", extra_headers={"BCOV-POLICY": BRIGHTCOVE_POLICY})
         entries = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
@@ -272,23 +290,46 @@ class TaiwanPlus:
                 if "mpegurl" in mime or "hls" in mime or any(urllib.parse.urlparse(str(u)).path.lower().endswith(".m3u8") for u in urls):
                     hls_urls.extend(str(u) for u in urls if u)
         if not hls_urls:
+            self.log(
+                "Brightcove: no HLS source for video %s after %.2fs" % (video_id, time.monotonic() - started),
+                xbmc.LOGWARNING,
+            )
             return None
         master_url = hls_urls[0]
+        self.log("Brightcove: master playlist %s" % master_url)
         master_text = self._fetch_text(master_url)
         subtitles.extend(self._hls_subtitles(master_url, master_text))
-        url = self._choose_resolution_variant(master_url, self._preferred_resolution(), master_text=master_text)
+        preferred = self._preferred_resolution()
+        direct_play = not self._inputstream_available()
+        url = self._choose_resolution_variant(master_url, preferred, master_text=master_text, direct_play=direct_play)
+        self.log(
+            "Brightcove: selected %s (preferred=%s, %s, %d subtitle(s)) in %.2fs"
+            % (
+                url,
+                preferred,
+                "direct play" if direct_play else "inputstream.adaptive",
+                len(self._merge_subtitles(subtitles)),
+                time.monotonic() - started,
+            )
+        )
         return url, self._merge_subtitles(subtitles)
 
     def _fetch_text(self, url):
+        started = time.monotonic()
         try:
             request = urllib.request.Request(
                 url,
                 headers={"Accept": "application/vnd.apple.mpegurl", "User-Agent": USER_AGENT, "BCOV-POLICY": BRIGHTCOVE_POLICY},
             )
             with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-                return response.read().decode("utf-8", "replace")
+                text = response.read().decode("utf-8", "replace")
+            self.log("HLS fetch %s (%d chars) in %.2fs" % (url, len(text), time.monotonic() - started))
+            return text
         except Exception as exc:
-            self.log("unable to fetch text URL %s: %s" % (url, exc), xbmc.LOGWARNING)
+            self.log(
+                "unable to fetch text URL %s after %.2fs: %s" % (url, time.monotonic() - started, exc),
+                xbmc.LOGWARNING,
+            )
             return ""
 
     @staticmethod
@@ -314,6 +355,12 @@ class TaiwanPlus:
                 continue
             uri = attrs.get("URI")
             uri = urllib.parse.urljoin(master_url, uri) if uri else None
+            # HLS subtitle renditions are playlists of subtitle segments, not a
+            # subtitle file Kodi can load. Passing them to ListItem.setSubtitles()
+            # blocks playback, so skip them; Brightcove's direct text tracks are
+            # used instead.
+            if uri and urllib.parse.urlparse(uri).path.lower().endswith((".m3u8", ".mpd")):
+                continue
             subtitles.append(
                 {
                     "name": attrs.get("NAME") or attrs.get("GROUP-ID") or "Subtitle",
@@ -390,20 +437,68 @@ class TaiwanPlus:
             return PREFERRED_RESOLUTION_DEFAULT
         return value
 
-    def _choose_resolution_variant(self, master_url, preferred, master_text=None):
-        if preferred == "auto" or not master_url or not urllib.parse.urlparse(master_url).path.lower().endswith(".m3u8"):
+    @staticmethod
+    def _inputstream_available(name="inputstream.adaptive"):
+        try:
+            return bool(xbmc.getCondVisibility("System.HasAddon(%s)" % name))
+        except Exception:
+            return False
+
+    def _cache_subtitle(self, uri, index):
+        """Download a remote subtitle to a local file Kodi can load reliably."""
+        if not uri:
+            return None
+        if not uri.startswith(("http://", "https://")):
+            return uri
+        started = time.monotonic()
+        try:
+            request = urllib.request.Request(uri, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+                data = response.read()
+        except Exception as exc:
+            self.log(
+                "unable to download subtitle %s after %.2fs: %s" % (uri, time.monotonic() - started, exc),
+                xbmc.LOGWARNING,
+            )
+            return None
+        ext = os.path.splitext(urllib.parse.urlparse(uri).path)[1].lower()
+        if ext not in (".vtt", ".srt", ".ttml", ".ass", ".ssa", ".sub"):
+            ext = ".vtt"
+        try:
+            temp_dir = xbmcvfs.translatePath("special://temp/")
+            path = os.path.join(temp_dir, "taiwanplus_subtitle_%d%s" % (index, ext))
+            with open(path, "wb") as handle:
+                handle.write(data)
+        except Exception as exc:
+            self.log("unable to cache subtitle %s: %s" % (uri, exc), xbmc.LOGWARNING)
+            return None
+        self.log(
+            "Subtitle %d cached (%d bytes) in %.2fs: %s" % (index, len(data), time.monotonic() - started, path)
+        )
+        return path
+
+    def _choose_resolution_variant(self, master_url, preferred, master_text=None, direct_play=False):
+        if not master_url or not urllib.parse.urlparse(master_url).path.lower().endswith(".m3u8"):
             return master_url
         if master_text is None:
             master_text = self._fetch_text(master_url)
         playlist = master_text
         if not playlist:
             return master_url
-        # Preserve master-level audio/subtitle groups for Kodi.
-        if re.search(r"#EXT-X-MEDIA:TYPE=(?:AUDIO|SUBTITLES)", playlist, re.IGNORECASE):
+        # Preserve master-level audio/subtitle groups for Kodi, but only when
+        # inputstream.adaptive is used. Kodi's built-in HLS demuxer can stall on
+        # a master playlist with EXT-X-MEDIA groups, so direct playback selects
+        # a rendition playlist (which carries muxed audio+video) instead.
+        if not direct_play and re.search(r"#EXT-X-MEDIA:TYPE=(?:AUDIO|SUBTITLES)", playlist, re.IGNORECASE):
             return master_url
         variants = self._hls_variants(master_url, playlist)
         if not variants:
             return master_url
+        if preferred == "auto":
+            if not direct_play:
+                return master_url
+            chosen = max(variants, key=lambda v: ((v["height"] if v["height"] is not None else -1), v["bandwidth"]))
+            return chosen["uri"]
         if preferred == "max":
             chosen = max(variants, key=lambda v: ((v["height"] if v["height"] is not None else -1), v["bandwidth"]))
             return chosen["uri"]
@@ -792,6 +887,8 @@ class TaiwanPlus:
     # ------------------------------------------------------------------ #
 
     def _play_vod(self, vod_id):
+        started = time.monotonic()
+        self.log("Play VOD %s: requesting detail" % vod_id)
         data = self._request_json("vods/%s/detail" % vod_id, method="GET")
         detail = data.get("data") if isinstance(data, dict) else None
         video_id = None
@@ -802,13 +899,17 @@ class TaiwanPlus:
         if not video_id:
             self.log("Unable to resolve brightcove video id for vod %s" % vod_id, xbmc.LOGWARNING)
             return []
+        self.log("Play VOD %s: brightcove video id %s (%.2fs)" % (vod_id, video_id, time.monotonic() - started))
         result = self._brightcove_stream_url_and_subtitles(video_id)
         if not result or not result[0]:
             self.log("Unable to resolve brightcove stream for %s" % video_id, xbmc.LOGWARNING)
             return []
+        self.log("Play VOD %s: stream ready in %.2fs: %s" % (vod_id, time.monotonic() - started, result[0]))
         return self._play_stream(result[0], "TaiwanPlus", result[1])
 
     def _play_live(self):
+        started = time.monotonic()
+        self.log("Play live: requesting brightcove video id")
         data = self._request_json("live/bcvideoid", method="GET")
         video_id = None
         if isinstance(data, dict):
@@ -818,10 +919,12 @@ class TaiwanPlus:
         if not video_id:
             self.log("Unable to resolve live brightcove video id", xbmc.LOGWARNING)
             return []
+        self.log("Play live: brightcove video id %s (%.2fs)" % (video_id, time.monotonic() - started))
         result = self._brightcove_stream_url_and_subtitles(video_id)
         if not result or not result[0]:
             self.log("Unable to resolve live brightcove stream for %s" % video_id, xbmc.LOGWARNING)
             return []
+        self.log("Play live: stream ready in %.2fs: %s" % (time.monotonic() - started, result[0]))
         return self._play_stream(result[0], "TaiwanPlus Live", result[1])
 
 
@@ -858,6 +961,7 @@ def main(args=None):
         handle = -1
 
     plugin = TaiwanPlus()
+    started = time.monotonic()
 
     try:
         result = plugin._dispatch(url)
@@ -895,19 +999,44 @@ def main(args=None):
             li.setContentLookup(False)
         except Exception:
             pass
-        try:
-            li.setProperty("inputstream", first.get("inputstream") or "inputstream.adaptive")
-            li.setProperty("inputstream.adaptive.manifest_type", first.get("manifest_type") or "hls")
-        except Exception:
-            pass
+        inputstream = first.get("inputstream") or "inputstream.adaptive"
+        inputstream_available = plugin._inputstream_available(inputstream)
+        if inputstream_available:
+            try:
+                li.setProperty("inputstream", inputstream)
+                li.setProperty("inputstream.adaptive.manifest_type", first.get("manifest_type") or "hls")
+            except Exception:
+                pass
+        else:
+            plugin.log("inputstream addon %s not available, using direct playback" % inputstream)
         subtitle_uris = first.get("subtitle_uris") or []
         if not subtitle_uris and isinstance(first.get("subtitles"), list):
             subtitle_uris = [s.get("uri") for s in first["subtitles"] if isinstance(s, dict) and s.get("uri")]
-        if subtitle_uris:
+        # Only pass real subtitle files to Kodi; HLS/DASH playlists block playback.
+        subtitle_uris = [
+            uri for uri in subtitle_uris
+            if uri and not urllib.parse.urlparse(uri).path.lower().endswith((".m3u8", ".mpd"))
+        ]
+        local_subtitles = []
+        for index, uri in enumerate(subtitle_uris):
+            path = plugin._cache_subtitle(uri, index)
+            if path:
+                local_subtitles.append(path)
+        if local_subtitles:
             try:
-                li.setSubtitles(subtitle_uris)
+                li.setSubtitles(local_subtitles)
             except Exception:
                 pass
+        plugin.log(
+            "Playing %s: url=%s, %d subtitle(s), inputstream=%s (resolved in %.2fs)"
+            % (
+                label,
+                stream_url,
+                len(local_subtitles),
+                inputstream if inputstream_available else "direct",
+                time.monotonic() - started,
+            )
+        )
         xbmcplugin.setResolvedUrl(handle, bool(stream_url), li)
         return
 

@@ -76,7 +76,8 @@ subtitle groups.
 The addon has a `preferred_resolution` setting:
 
 - `auto` (default): pass the Brightcove HLS master playlist to Kodi and let
-  `inputstream.adaptive` choose renditions.
+  `inputstream.adaptive` choose renditions. When `inputstream.adaptive` is not
+  available (direct playback), the highest-quality rendition is selected instead.
 - `360p`, `540p`, `720p`, `1080p`: choose the highest-bandwidth HLS rendition
   not exceeding that height; falls back to the lowest available rendition or the
   master playlist.
