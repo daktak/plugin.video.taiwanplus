@@ -302,6 +302,8 @@ class TaiwanPlus:
         preferred = self._preferred_resolution()
         direct_play = not self._inputstream_available()
         url = self._choose_resolution_variant(master_url, preferred, master_text=master_text, direct_play=direct_play)
+        if direct_play and url != master_url:
+            url = self._write_direct_play_playlist(master_url, master_text, url)
         self.log(
             "Brightcove: selected %s (preferred=%s, %s, %d subtitle(s)) in %.2fs"
             % (
@@ -343,6 +345,64 @@ class TaiwanPlus:
                 value = value[1:-1]
             result[key] = value
         return result
+
+    def _hls_media(self, playlist, media_type):
+        """Return EXT-X-MEDIA renditions grouped by GROUP-ID for a media type."""
+        groups = {}
+        for line in (playlist or "").splitlines():
+            line = line.strip()
+            if not line.startswith("#EXT-X-MEDIA"):
+                continue
+            attrs = self._hls_attributes(line.split(":", 1)[1] if ":" in line else "")
+            if attrs.get("TYPE", "").upper() != media_type.upper():
+                continue
+            group = attrs.get("GROUP-ID")
+            if group:
+                groups.setdefault(group, []).append(attrs)
+        return groups
+
+    def _write_direct_play_playlist(self, master_url, playlist, variant_uri):
+        """Build a minimal local master pairing one video rendition with its audio.
+
+        Kodi's built-in HLS demuxer stalls on Brightcove's full master playlist,
+        and a video rendition alone has no audio (audio is a separate rendition).
+        """
+        variants = self._hls_variants(master_url, playlist)
+        chosen = next((v for v in variants if v["uri"] == variant_uri), None)
+        if not chosen or not chosen.get("audio"):
+            return variant_uri
+        renditions = self._hls_media(playlist, "AUDIO").get(chosen["audio"], [])
+        if not renditions:
+            return variant_uri
+        audio = next((r for r in renditions if r.get("DEFAULT", "").upper() == "YES"), renditions[0])
+        audio_uri = audio.get("URI")
+        if not audio_uri:
+            return variant_uri
+        audio_uri = urllib.parse.urljoin(master_url, audio_uri)
+        lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:4",
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="%s",DEFAULT=YES,AUTOSELECT=YES%s,URI="%s"'
+            % (
+                audio.get("NAME") or "audio",
+                ',LANGUAGE="%s"' % audio["LANGUAGE"] if audio.get("LANGUAGE") else "",
+                audio_uri,
+            ),
+            '#EXT-X-STREAM-INF:PROGRAM-ID=0,BANDWIDTH=%d,AUDIO="audio"'
+            % (chosen.get("bandwidth") or 0),
+            variant_uri,
+            "",
+        ]
+        try:
+            temp_dir = xbmcvfs.translatePath("special://temp/")
+            path = os.path.join(temp_dir, "taiwanplus_stream.m3u8")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("\n".join(lines))
+        except Exception as exc:
+            self.log("unable to write direct play playlist: %s" % exc, xbmc.LOGWARNING)
+            return variant_uri
+        self.log("Direct play playlist: %s (video + audio rendition)" % path)
+        return path
 
     def _hls_subtitles(self, master_url, playlist):
         subtitles = []
@@ -444,7 +504,7 @@ class TaiwanPlus:
         except Exception:
             return False
 
-    def _cache_subtitle(self, uri, index):
+    def _cache_subtitle(self, uri, index, language=None, used_names=None):
         """Download a remote subtitle to a local file Kodi can load reliably."""
         if not uri:
             return None
@@ -466,14 +526,29 @@ class TaiwanPlus:
             ext = ".vtt"
         try:
             temp_dir = xbmcvfs.translatePath("special://temp/")
-            path = os.path.join(temp_dir, "taiwanplus_subtitle_%d%s" % (index, ext))
+            # Name the file after the subtitle language so Kodi's subtitle menu
+            # shows something meaningful instead of a generic index.
+            label = re.sub(r"[^A-Za-z0-9]+", "_", str(language or "subtitle")).strip("_").lower() or "subtitle"
+            name = "taiwanplus_%s" % label
+            if used_names is not None:
+                candidate = name
+                suffix = 2
+                while candidate in used_names:
+                    candidate = "%s_%d" % (name, suffix)
+                    suffix += 1
+                name = candidate
+                used_names.add(name)
+            else:
+                name = "%s_%d" % (name, index)
+            path = os.path.join(temp_dir, name + ext)
             with open(path, "wb") as handle:
                 handle.write(data)
         except Exception as exc:
             self.log("unable to cache subtitle %s: %s" % (uri, exc), xbmc.LOGWARNING)
             return None
         self.log(
-            "Subtitle %d cached (%d bytes) in %.2fs: %s" % (index, len(data), time.monotonic() - started, path)
+            "Subtitle %d (%s) cached (%d bytes) in %.2fs: %s"
+            % (index, language or "unknown", len(data), time.monotonic() - started, path)
         )
         return path
 
@@ -544,12 +619,14 @@ class TaiwanPlus:
                 height = int(resolution.group(2))
             bandwidth_match = re.search(r"(?:^|,)BANDWIDTH\s*=\s*(\d+)", attrs, re.IGNORECASE)
             bandwidth = int(bandwidth_match.group(1)) if bandwidth_match else 0
+            audio_group = re.search(r'(?:^|,)AUDIO\s*=\s*"([^"]+)"', attrs, re.IGNORECASE)
             variants.append(
                 {
                     "uri": urllib.parse.urljoin(master_url, uri),
                     "width": width,
                     "height": height,
                     "bandwidth": bandwidth,
+                    "audio": audio_group.group(1) if audio_group else None,
                 }
             )
         return variants
@@ -1009,17 +1086,22 @@ def main(args=None):
                 pass
         else:
             plugin.log("inputstream addon %s not available, using direct playback" % inputstream)
-        subtitle_uris = first.get("subtitle_uris") or []
-        if not subtitle_uris and isinstance(first.get("subtitles"), list):
-            subtitle_uris = [s.get("uri") for s in first["subtitles"] if isinstance(s, dict) and s.get("uri")]
-        # Only pass real subtitle files to Kodi; HLS/DASH playlists block playback.
-        subtitle_uris = [
-            uri for uri in subtitle_uris
-            if uri and not urllib.parse.urlparse(uri).path.lower().endswith((".m3u8", ".mpd"))
-        ]
+        subtitle_entries = []
+        if isinstance(first.get("subtitles"), list):
+            subtitle_entries = [
+                (sub.get("uri"), sub.get("language") or sub.get("name"))
+                for sub in first["subtitles"]
+                if isinstance(sub, dict) and sub.get("uri")
+            ]
+        if not subtitle_entries:
+            subtitle_entries = [(uri, None) for uri in (first.get("subtitle_uris") or [])]
         local_subtitles = []
-        for index, uri in enumerate(subtitle_uris):
-            path = plugin._cache_subtitle(uri, index)
+        used_subtitle_names = set()
+        for index, (uri, language) in enumerate(subtitle_entries):
+            # Only pass real subtitle files to Kodi; HLS/DASH playlists block playback.
+            if not uri or urllib.parse.urlparse(uri).path.lower().endswith((".m3u8", ".mpd")):
+                continue
+            path = plugin._cache_subtitle(uri, index, language, used_subtitle_names)
             if path:
                 local_subtitles.append(path)
         if local_subtitles:
